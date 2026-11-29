@@ -23,7 +23,9 @@ import { Search, SwapHoriz, TrendingDown, HistoryToggleOff, Block, ExpandMore } 
 import { Slot } from '../../assets/ItemAux';
 import CleaningIcon from './CleaningIcon';
 
-const SLOT_NAMES = Object.getOwnPropertyNames(Slot).map((key) => Slot[key][0]);
+const SLOT_NAMES = Object.getOwnPropertyNames(Slot)
+    .map((key) => Slot[key][0])
+    .filter((name) => name !== 'other');
 
 const STATUS_FILTERS = [
     { value: 'all', label: 'All' },
@@ -107,7 +109,7 @@ const StatBreakdown = ({ item, replacement }) => {
                         const own = statValue(item, stat);
                         const other = replacement ? statValue(replacement, stat) : null;
                         const otherWins = replacement && other !== null && (own === null || other > own);
-                        const ownWins = own !== null && (other === null || own > other);
+                        const ownWins = Boolean(replacement) && own !== null && (other === null || own > other);
 
                         return (
                             <TableRow key={stat}>
@@ -326,6 +328,13 @@ const CleaningTable = ({ report, itemdata }) => {
                                                         label="Old zone"
                                                         color="default"
                                                         hint="From a zone you have already progressed past"
+                                                    />
+                                                )}
+                                                {row.unmaxed && (
+                                                    <ReasonChip
+                                                        label="Not Lv 100"
+                                                        color="info"
+                                                        hint="Not maxed to Lv 100 yet — max it for the set bonus before selling"
                                                     />
                                                 )}
                                                 {row.disabled && (

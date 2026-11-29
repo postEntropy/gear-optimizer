@@ -1,7 +1,23 @@
-import { Factors, Slot } from '../assets/ItemAux';
+import { Factors, SetName, Slot } from '../assets/ItemAux';
 import { Optimizer } from '../Optimizer';
 
-const EXCLUDED_FACTORS = ['NONE', 'DELETE', 'INSERT'];
+// Exclude UI placeholders, early-hard-capping resource speeds, and negative-exponent
+// cap-speed priorities (whose -1 cap exponent contradicts +cap priorities).
+const EXCLUDED_FACTORS = [
+    'NONE',
+    'DELETE',
+    'INSERT',
+    'ENERGY_SPEED',
+    'MAGIC_SPEED',
+    'ECAPSPEED',
+    'MCAPSPEED',
+    'XCAPSPEED'
+];
+
+const SEAL_OF_THE_EXILE_ID = 335;
+const LONELY_FLUBBER_ID = 120;
+const FINAL_PENDANT_ID = 504;
+const FINAL_LOOTY_ID = 505;
 
 const SLOT_NAMES = Object.getOwnPropertyNames(Slot)
     .map((key) => Slot[key][0])
@@ -41,30 +57,92 @@ function relevantFactorNames() {
     });
 }
 
+function relevantStatNames(factorNames) {
+    const stats = new Set();
+    factorNames.forEach((name) => {
+        (Factors[name]?.[1] || []).forEach((stat) => stats.add(stat));
+    });
+    return Array.from(stats);
+}
+
 /**
- * @return {number[]} ids of items the user actually owns, excluding empty slots
- * and the internal cube/base items (id >= 10000).
+ * Items required for game progression or permanent set/heart bonuses that
+ * should never be recommended for selling.
+ */
+export function isProtectedProgressionItem(item) {
+    if (!item) return false;
+    if (item.id === SEAL_OF_THE_EXILE_ID || item.id === LONELY_FLUBBER_ID) return true;
+
+    const zoneName = Array.isArray(item.zone) ? item.zone[0] : null;
+    if (zoneName === SetName.FOREST_PENDANT[0] && item.id !== FINAL_PENDANT_ID) return true;
+    if (zoneName === SetName.LOOTY[0] && item.id !== FINAL_LOOTY_ID) return true;
+    if (zoneName === SetName.HEART[0] && (item.level ?? 100) < 100) return true;
+
+    return false;
+}
+
+/**
+ * Returns a copy of `item` scaled to Lv 100 without mutating the original
+ * item, so newly dropped low-level gear is judged by its full Lv 100 potential.
+ */
+function normalizeItemToMaxLevel(item) {
+    if (!item || item.level === 100) return item;
+
+    const currentLevel = typeof item.level === 'number' ? item.level : 100;
+    const scale = 2 / (1 + currentLevel / 100);
+    const normalized = { ...item, level: 100 };
+
+    (item.statnames || []).forEach((stat) => {
+        if (item.base && typeof item.base[stat] === 'number') {
+            normalized[stat] = item.base[stat] * 2;
+        } else if (typeof item[stat] === 'number') {
+            normalized[stat] = item[stat] * scale;
+        }
+    });
+
+    return normalized;
+}
+
+function buildMaxLevelItemData(itemdata, ownedIds) {
+    const maxItemData = { ...itemdata };
+    ownedIds.forEach((id) => {
+        if (itemdata[id]) {
+            maxItemData[id] = normalizeItemToMaxLevel(itemdata[id]);
+        }
+    });
+    return maxItemData;
+}
+
+/**
+ * @return {number[]} deduplicated ids of items the user actually owns,
+ * excluding empty slots, `other` slots, and internal cube/base items (id >= 10000).
  */
 export function getOwnedIds(state) {
     const itemdata = state.itemdata || {};
-    return (state.ownedItemIds || []).filter((id) => {
+    const seen = new Set();
+    const result = [];
+
+    (state.ownedItemIds || []).forEach((id) => {
+        if (seen.has(id)) return;
         const item = itemdata[id];
-        return item && !item.empty && id < 10000;
+        if (!item || item.empty || id >= 10000) return;
+        if (item.slot?.[0] === 'other') return;
+        seen.add(id);
+        result.push(id);
     });
+
+    return result;
 }
 
 /**
  * Every id that is worth keeping: equipped items, items stored in saved
- * loadouts, and every owned item sitting on the Pareto frontier of any
- * priority in the game.
+ * loadouts, protected progression items, and every owned item sitting on the
+ * Pareto frontier of any relevant priority (evaluated at Lv 100 potential).
  *
  * Owned items are ranked on their own merits, regardless of the current zone,
- * titan version, looty or pendant settings. Those settings decide which items
- * the optimizer would equip right now, not which items are worth keeping, and
- * letting them narrow this scan made the report call powerful gear redundant
- * just because it was filtered out of the current optimization.
+ * titan version, looty, pendant, or disable settings.
  */
-export function computeUsedSet(state, ownedIds, onProgress) {
+export function computeUsedSet(state, ownedIds, onProgress, maxItemData = null) {
     const itemdata = state.itemdata || {};
     const used = new Set();
 
@@ -86,7 +164,14 @@ export function computeUsedSet(state, ownedIds, onProgress) {
         });
     });
 
-    const optimizer = new Optimizer(state);
+    ownedIds.forEach((id) => {
+        if (isProtectedProgressionItem(itemdata[id])) {
+            used.add(id);
+        }
+    });
+
+    const normalizedData = maxItemData || buildMaxLevelItemData(itemdata, ownedIds);
+    const optimizer = new Optimizer({ ...state, itemdata: normalizedData });
     const ownedSet = new Set(ownedIds);
     const capacities = getSlotCapacities(state);
     const factorNames = relevantFactorNames();
@@ -96,16 +181,12 @@ export function computeUsedSet(state, ownedIds, onProgress) {
     factorNames.forEach((factorName, index) => {
         optimizer.factors = Factors[factorName];
 
-        Object.keys(Slot).forEach((slotKey) => {
-            const slotName = Slot[slotKey][0];
-            if (slotName === 'other') return;
-
+        SLOT_NAMES.forEach((slotName) => {
             const itemsInSlot = ownedIds
-                .filter((id) => itemdata[id]
-                    && !itemdata[id].disable
-                    && itemdata[id].slot[0] === slotName
-                    && Array.isArray(itemdata[id].zone))
-                .map((id) => itemdata[id]);
+                .filter((id) => normalizedData[id]
+                    && normalizedData[id].slot?.[0] === slotName
+                    && Array.isArray(normalizedData[id].zone))
+                .map((id) => normalizedData[id]);
 
             if (itemsInSlot.length === 0) return;
 
@@ -121,84 +202,78 @@ export function computeUsedSet(state, ownedIds, onProgress) {
     return used;
 }
 
-/**
- * Value of one stat of an item under the optimizer's current priority, in the
- * direction that priority rewards. Missing stats use the same zero/baseline
- * convention as the optimizer's Pareto test, so an item that rolls a stat is
- * never beaten by one that does not roll it at all.
- */
-const statValue = (entry, index, exponents) => {
-    if (entry.present[index]) return entry.pows[index];
-    return exponents === null || exponents[index] > 0 ? 0 : 1;
-};
-
-/**
- * Compares two items under the optimizer's current priority: `1` when `major`
- * is at least as good on every stat and strictly better on one, `0` when they
- * are indistinguishable, `-1` when `major` loses on some stat.
- */
-const compareUnderPriority = (optimizer, major, minor) => {
-    const a = optimizer.statvals(major);
-    const b = optimizer.statvals(minor);
-    const exponents = optimizer.factors.length > 2 ? optimizer.factors[2] : null;
-    let better = false;
-    for (let i = 0; i < a.present.length; i++) {
-        const av = statValue(a, i, exponents);
-        const bv = statValue(b, i, exponents);
-        if (av < bv) return -1;
-        if (av > bv) better = true;
-    }
-    return better ? 1 : 0;
-};
-
-const beatsEveryPriority = (optimizer, major, minor, factorNames) => {
+const strictlyDominatesRecord = (peer, item) => {
     let strictlyBetter = false;
-    for (let i = 0; i < factorNames.length; i++) {
-        optimizer.factors = Factors[factorNames[i]];
-        const result = compareUnderPriority(optimizer, major, minor);
-        if (result < 0) return false;
-        if (result > 0) strictlyBetter = true;
+    for (let k = 0; k < item.present.length; k++) {
+        if (item.present[k]) {
+            if (!peer.present[k] || peer.values[k] < item.values[k]) return false;
+            if (peer.values[k] > item.values[k]) strictlyBetter = true;
+        } else if (peer.present[k]) {
+            strictlyBetter = true;
+        }
     }
     return strictlyBetter;
 };
 
 /**
- * For every owned item, the ids of same-slot items that are strictly better for
- * **every** priority at once. Because those replacements never lose on any
- * stat that any priority rewards, they are safe to recommend: unlike a plain
- * total-stat comparison, an item that is the only source of a stat (or that is
- * optimal for a negative-weight priority such as cap speed) is never called
- * replaceable by something that is worse for that purpose.
+ * For every owned item, the ids of same-slot items that are at least as good on
+ * every relevant stat (evaluated at Lv 100 potential) and strictly better on at
+ * least one. An item that is the only source of a relevant stat is never marked
+ * dominated by something missing that stat.
  */
-export function findSafeDominators(state, ownedIds) {
+export function findSafeDominators(state, ownedIds, maxItemData = null) {
     const itemdata = state.itemdata || {};
-    const factorNames = relevantFactorNames();
-    const optimizer = new Optimizer(state);
+    const normalizedData = maxItemData || buildMaxLevelItemData(itemdata, ownedIds);
+    const relevantStats = relevantStatNames(relevantFactorNames());
+    const statCount = relevantStats.length;
+
     const bySlot = new Map();
+    const seen = new Set();
 
     ownedIds.forEach((id) => {
-        const item = itemdata[id];
+        if (seen.has(id)) return;
+        const item = normalizedData[id];
         if (!item) return;
+        seen.add(id);
+
         const slotName = item.slot[0];
+        const statSet = new Set(item.statnames || []);
+        const present = new Array(statCount);
+        const values = new Array(statCount);
+        for (let k = 0; k < statCount; k++) {
+            const stat = relevantStats[k];
+            if (statSet.has(stat)) {
+                present[k] = true;
+                values[k] = typeof item[stat] === 'number' ? item[stat] : 0;
+            } else {
+                present[k] = false;
+                values[k] = 0;
+            }
+        }
+
+        const record = { id, slot: slotName, present, values };
         if (!bySlot.has(slotName)) bySlot.set(slotName, []);
-        bySlot.get(slotName).push(item);
+        bySlot.get(slotName).push(record);
     });
 
     const dominators = new Map();
+    bySlot.forEach((records) => {
+        for (let i = 0; i < records.length; i++) {
+            const item = records[i];
+            const safe = [];
+            for (let j = 0; j < records.length; j++) {
+                if (i === j) continue;
+                const peer = records[j];
+                if (strictlyDominatesRecord(peer, item)) {
+                    safe.push(peer.id);
+                }
+            }
+            dominators.set(item.id, safe);
+        }
+    });
+
     ownedIds.forEach((id) => {
-        const item = itemdata[id];
-        if (!item) {
-            dominators.set(id, []);
-            return;
-        }
-        const safe = [];
-        const peers = bySlot.get(item.slot[0]) || [];
-        for (let i = 0; i < peers.length; i++) {
-            const peer = peers[i];
-            if (peer.id === id) continue;
-            if (beatsEveryPriority(optimizer, peer, item, factorNames)) safe.push(peer.id);
-        }
-        dominators.set(id, safe);
+        if (!dominators.has(id)) dominators.set(id, []);
     });
 
     return dominators;
@@ -211,8 +286,8 @@ export function findSafeDominators(state, ownedIds) {
  * owned items in the same slot to run out of slots for them (`replaceable`).
  *
  * `capacities` maps a slot name to how many of that slot can be worn at once.
- * `dominators` maps an item id to the same-slot items that beat it for every
- * priority, so a replacement is only ever named when it is genuinely better.
+ * `dominators` maps an item id to the same-slot items that beat it across all
+ * relevant stats, so a replacement is only ever named when it is genuinely better.
  */
 export function categorizeItems({ ownedIds, usedSet, itemdata, zone, capacities = {}, dominators = new Map() }) {
     const unused = [];
@@ -221,9 +296,11 @@ export function categorizeItems({ ownedIds, usedSet, itemdata, zone, capacities 
     ownedIds.forEach((id) => {
         const item = itemdata[id];
         if (!item) return;
+
+        const protectedItem = isProtectedProgressionItem(item);
         const safe = dominators.get(id) || [];
         const capacity = Math.max(1, capacities[item.slot[0]] || 1);
-        const redundant = safe.length >= capacity;
+        const redundant = !protectedItem && safe.length >= capacity;
         const replacement = redundant
             ? (safe.find((peerId) => usedSet.has(peerId)) ?? safe[0])
             : null;
@@ -232,10 +309,11 @@ export function categorizeItems({ ownedIds, usedSet, itemdata, zone, capacities 
             slot: item.slot[0],
             level: item.level,
             zone: item.zone ? item.zone[1] : null,
-            disabled: !!item.disable
+            disabled: !!item.disable,
+            unmaxed: typeof item.level === 'number' && item.level < 100
         };
 
-        if (usedSet.has(id)) {
+        if (usedSet.has(id) || protectedItem) {
             if (redundant) {
                 replaceable.push({ ...base, bestOwnedId: replacement });
             }
@@ -253,10 +331,13 @@ export function categorizeItems({ ownedIds, usedSet, itemdata, zone, capacities 
 }
 
 export function buildCleaningReport(state, onProgress) {
+    const capacities = getSlotCapacities(state);
     const report = {
         needsSave: false,
         generatedAt: Date.now(),
         zone: state.zone,
+        offhand: state.offhand || 0,
+        accslots: capacities.accessory || 0,
         ownedCount: 0,
         usedCount: 0,
         unusedCount: 0,
@@ -266,17 +347,24 @@ export function buildCleaningReport(state, onProgress) {
         usedIds: []
     };
 
-    if ((state.ownedItemIds || []).length === 0) {
+    const ownedIds = getOwnedIds(state);
+    if (ownedIds.length === 0) {
         report.needsSave = true;
         return report;
     }
 
     const itemdata = state.itemdata || {};
-    const ownedIds = getOwnedIds(state);
-    const capacities = getSlotCapacities(state);
-    const usedSet = computeUsedSet(state, ownedIds, onProgress);
-    const dominators = findSafeDominators(state, ownedIds);
-    const { unused, replaceable } = categorizeItems({ ownedIds, usedSet, itemdata, zone: state.zone, capacities, dominators });
+    const maxItemData = buildMaxLevelItemData(itemdata, ownedIds);
+    const usedSet = computeUsedSet(state, ownedIds, onProgress, maxItemData);
+    const dominators = findSafeDominators(state, ownedIds, maxItemData);
+    const { unused, replaceable } = categorizeItems({
+        ownedIds,
+        usedSet,
+        itemdata,
+        zone: state.zone,
+        capacities,
+        dominators
+    });
 
     report.ownedCount = ownedIds.length;
     report.usedCount = ownedIds.reduce((count, id) => (usedSet.has(id) ? count + 1 : count), 0);

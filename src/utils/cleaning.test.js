@@ -1,7 +1,14 @@
 import { describe, it, expect } from 'vitest';
-import { categorizeItems, getOwnedIds, getSlotCapacities, findSafeDominators, buildCleaningReport } from './cleaning';
+import {
+    categorizeItems,
+    computeUsedSet,
+    getOwnedIds,
+    getSlotCapacities,
+    findSafeDominators,
+    buildCleaningReport
+} from './cleaning';
 import { ITEMLIST, LOOTIES, PENDANTS } from '../assets/Items';
-import { ItemContainer, ItemNameContainer } from '../assets/ItemAux';
+import { ItemContainer, ItemNameContainer, SetName, update_level } from '../assets/ItemAux';
 
 const makeItem = (overrides) => ({
     id: 1,
@@ -24,14 +31,15 @@ const toItemData = (items) => items.reduce((acc, item) => {
 const withDominators = (entries) => new Map(entries);
 
 describe('getOwnedIds', () => {
-    it('drops empty slots, internal ids and ids missing from itemdata', () => {
+    it('drops empty slots, internal ids, other slots, duplicates and ids missing from itemdata', () => {
         const itemdata = toItemData([
             makeItem({ id: 1 }),
             makeItem({ id: 2, empty: true }),
             makeItem({ id: 10001 }),
-            makeItem({ id: 3 })
+            makeItem({ id: 3 }),
+            makeItem({ id: 4, slot: ['other', 6] })
         ]);
-        const state = { itemdata, ownedItemIds: [1, 2, 3, 10001, 999] };
+        const state = { itemdata, ownedItemIds: [1, 2, 1, 3, 4, 10001, 999, 3] };
         expect(getOwnedIds(state)).toEqual([1, 3]);
     });
 });
@@ -185,13 +193,52 @@ describe('findSafeDominators', () => {
         expect(dominators.get(accessory.id)).not.toContain(helmet.id);
     });
 
-    it('never lets an item that lacks a stat beat the only item that rolls it', () => {
-        // Crappy Boots rolls Energy Speed; Limburger Boots does not.
-        const crappy = byName('Crappy Boots');
-        const limburger = byName('Limburger Boots');
-        const owned = [crappy.id, limburger.id];
+    it('never lets an item that lacks a relevant stat beat the item that rolls it', () => {
+        // Combat Cheese rolls Gold Drops; Magitech Ring does not.
+        const cheese = byName('Combat Cheese');
+        const ring = byName('Magitech Ring');
+        const owned = [cheese.id, ring.id];
         const dominators = findSafeDominators(buildState(owned), owned);
-        expect(dominators.get(crappy.id)).not.toContain(limburger.id);
+        expect(dominators.get(cheese.id)).not.toContain(ring.id);
+    });
+
+    it('allows strictly better cap gear to dominate weaker cap gear without CAPSPEED contradiction', () => {
+        const weak = makeItem({
+            id: 1,
+            slot: ['head', 1],
+            statnames: ['Power', 'Energy Cap', 'Magic Cap', 'Resource 3 Cap'],
+            Power: 10,
+            'Energy Cap': 10,
+            'Magic Cap': 10,
+            'Resource 3 Cap': 10
+        });
+        const strong = makeItem({
+            id: 2,
+            slot: ['head', 1],
+            statnames: ['Power', 'Energy Cap', 'Magic Cap', 'Resource 3 Cap'],
+            Power: 20,
+            'Energy Cap': 50,
+            'Magic Cap': 50,
+            'Resource 3 Cap': 50
+        });
+        const owned = [1, 2];
+        const dominators = findSafeDominators(buildState(owned, { itemdata: toItemData([weak, strong]) }), owned);
+        expect(dominators.get(1)).toEqual([2]);
+        expect(dominators.get(2)).toEqual([]);
+    });
+
+    it('does not double-count duplicate ownedItemIds for multi-slot capacities', () => {
+        const weak = makeItem({ id: 1, slot: ['weapon', 0], Power: 10, statnames: ['Power'] });
+        const strong = makeItem({ id: 2, slot: ['weapon', 0], Power: 50, statnames: ['Power'] });
+        const state = buildState([1, 2, 2], {
+            itemdata: toItemData([weak, strong]),
+            offhand: 25
+        });
+        const report = buildCleaningReport(state);
+        expect(report.ownedCount).toBe(2);
+        expect(report.usedCount).toBe(2);
+        expect(report.unusedCount).toBe(0);
+        expect(report.replaceableCount).toBe(0);
     });
 
     it('only names same-slot, strictly better items for real pairs', () => {
@@ -276,14 +323,140 @@ describe('buildCleaningReport against the real item catalog', () => {
         expect(ids(narrowed)).toEqual(ids(base));
     });
 
-    it('never names a replacement that is missing a stat the item rolls', () => {
+    it('never names a replacement that is missing a relevant stat the item rolls', () => {
+        const ignoredSpeeds = new Set(['Energy Speed', 'Magic Speed']);
         const ownedItemIds = allIds.slice(0, 400);
         const report = buildCleaningReport(buildState(ownedItemIds));
         report.unused.forEach((entry) => {
             if (entry.dominatedBy == null) return;
-            const itemStats = new Set(itemdata[entry.id].statnames || []);
+            const itemStats = (itemdata[entry.id].statnames || []).filter((stat) => !ignoredSpeeds.has(stat));
             const dominatorStats = new Set(itemdata[entry.dominatedBy].statnames || []);
             itemStats.forEach((stat) => expect(dominatorStats.has(stat)).toBe(true));
         });
+    });
+
+    it('does not let Energy/Magic Speed alone keep obsolete early boots in usedSet', () => {
+        const crappyBoots = byName('Crappy Boots');
+        const forestBoots = byName('Forest Boots');
+        const report = buildCleaningReport(buildState([crappyBoots.id, forestBoots.id]));
+        expect(report.usedIds).not.toContain(crappyBoots.id);
+        expect(report.unused.find((entry) => entry.id === crappyBoots.id)).toEqual(
+            expect.objectContaining({ id: crappyBoots.id, dominatedBy: forestBoots.id })
+        );
+    });
+
+    it('evaluates Lv 0 drops at their Lv 100 potential so they are not falsely marked unused', () => {
+        const oldBoots = makeItem({
+            id: 1,
+            name: 'Old Boots',
+            slot: ['boots', 4],
+            level: 100,
+            statnames: ['Toughness'],
+            base: { Toughness: 75 },
+            Toughness: 150
+        });
+        const newDrop = makeItem({
+            id: 2,
+            name: 'New High-Zone Boots',
+            slot: ['boots', 4],
+            level: 0,
+            statnames: ['Toughness'],
+            base: { Toughness: 100 },
+            Toughness: 100
+        });
+        const data = toItemData([oldBoots, newDrop]);
+        const report = buildCleaningReport(buildState([1, 2], { itemdata: data }));
+        expect(report.usedIds).toContain(2);
+        expect(report.unused.find((entry) => entry.id === 1)).toEqual(
+            expect.objectContaining({ id: 1, dominatedBy: 2 })
+        );
+        expect(data[2].level).toBe(0);
+    });
+
+    it('protects progression items and unmaxed hearts from being marked unused or replaceable', () => {
+        const seal = byName('Seal of the Exile');
+        const flubber = byName('The Lonely Flubber');
+        const pendant = byName('Forest Pendant');
+        const looty = byName('Looty McLootFace');
+        const redHeartBase = byName('My Red Heart <3');
+        const unmaxedHeart = Object.assign(Object.create(Object.getPrototypeOf(redHeartBase)), redHeartBase, {
+            base: { ...redHeartBase.base }
+        });
+        update_level(unmaxedHeart, 50);
+
+        const strongerAcc = makeItem({
+            id: 9001,
+            slot: ['accessory', 5],
+            zone: ['Final', 40],
+            statnames: ['Power', 'Toughness', 'Experience', 'Drop Chance', 'Gold Drops'],
+            Power: 1e9,
+            Toughness: 1e9,
+            Experience: 1000,
+            'Drop Chance': 1000,
+            'Gold Drops': 1000
+        });
+        const strongerWep = makeItem({
+            id: 9002,
+            slot: ['weapon', 0],
+            zone: ['Final', 40],
+            statnames: ['Power'],
+            Power: 1e9
+        });
+        const customData = new ItemContainer([
+            ...ITEMLIST.map((item) => [item.id, item]),
+            [unmaxedHeart.id, unmaxedHeart],
+            [strongerAcc.id, strongerAcc],
+            [strongerWep.id, strongerWep]
+        ]);
+        const owned = [seal.id, flubber.id, pendant.id, looty.id, unmaxedHeart.id, strongerAcc.id, strongerWep.id];
+        const report = buildCleaningReport(buildState(owned, {
+            itemdata: customData,
+            equip: ItemNameContainer(1, 0)
+        }));
+
+        [seal.id, flubber.id, pendant.id, looty.id, unmaxedHeart.id].forEach((id) => {
+            expect(report.usedIds).toContain(id);
+            expect(report.unused.some((entry) => entry.id === id)).toBe(false);
+            expect(report.replaceable.some((entry) => entry.id === id)).toBe(false);
+        });
+
+        // A Lv 100 Heart is no longer progression-protected and is evaluated on stats.
+        const maxedHeartReport = buildCleaningReport(buildState([redHeartBase.id, strongerAcc.id], {
+            equip: ItemNameContainer(1, 0),
+            itemdata: new ItemContainer([
+                ...ITEMLIST.map((item) => [item.id, item]),
+                [strongerAcc.id, strongerAcc]
+            ])
+        }));
+        expect(maxedHeartReport.unused.some((entry) => entry.id === redHeartBase.id)).toBe(true);
+    });
+
+    it('flags obsolete items below Lv 100 with unmaxed: true', () => {
+        const weak = makeItem({ id: 1, level: 25, statnames: ['Toughness'], base: { Toughness: 5 }, Toughness: 6.25 });
+        const strong = makeItem({ id: 2, level: 100, statnames: ['Toughness'], base: { Toughness: 50 }, Toughness: 100 });
+        const report = buildCleaningReport(buildState([1, 2], { itemdata: toItemData([weak, strong]) }));
+        expect(report.unused).toEqual([
+            expect.objectContaining({ id: 1, unmaxed: true, level: 25 })
+        ]);
+    });
+
+    it('evaluates disabled owned items on their own merits in computeUsedSet', () => {
+        const bestDisabled = makeItem({
+            id: 1,
+            disable: true,
+            slot: ['head', 1],
+            statnames: ['Power'],
+            Power: 500
+        });
+        const weakActive = makeItem({
+            id: 2,
+            disable: false,
+            slot: ['head', 1],
+            statnames: ['Power'],
+            Power: 50
+        });
+        const used = computeUsedSet(buildState([1, 2], { itemdata: toItemData([bestDisabled, weakActive]) }), [1, 2]);
+        expect(used.has(1)).toBe(true);
+        expect(used.has(2)).toBe(false);
     });
 });

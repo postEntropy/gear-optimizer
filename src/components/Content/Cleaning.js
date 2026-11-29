@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Box, Paper, Typography, Button, CircularProgress, LinearProgress, Alert, alpha, useTheme } from '@mui/material';
 import { CleaningServices, Stop, AutoAwesome, CheckCircleOutline, Inventory2 } from '@mui/icons-material';
@@ -8,6 +8,7 @@ import CleaningSummary from '../Cleaning/CleaningSummary';
 import CleaningTable from '../Cleaning/CleaningTable';
 import { CleaningReportAsync } from '../../actions/Cleaning';
 import { Terminate } from '../../actions/Terminate';
+import { getOwnedIds } from '../../utils/cleaning';
 
 const Cleaning = () => {
     const theme = useTheme();
@@ -18,13 +19,20 @@ const Cleaning = () => {
     const itemdata = useSelector((state) => state.optimizer.itemdata);
     const ownedItemIds = useSelector((state) => state.optimizer.ownedItemIds);
     const zone = useSelector((state) => state.optimizer.zone);
+    const offhand = useSelector((state) => state.optimizer.offhand);
+    const accslots = useSelector((state) => state.optimizer.equip?.accessory?.length || 0);
     const progress = useSelector((state) => state.optimizer.cleaningProgress);
 
-    const owned = ownedItemIds || [];
+    const owned = useMemo(() => getOwnedIds({ itemdata, ownedItemIds }), [itemdata, ownedItemIds]);
     const hasOwned = owned.length > 0;
     const hasReport = Boolean(report && !report.needsSave);
 
-    const stale = hasReport && (report.zone !== zone || report.ownedCount !== owned.length);
+    const stale = hasReport && (
+        report.zone !== zone
+        || report.ownedCount !== owned.length
+        || (report.offhand !== undefined && report.offhand !== (offhand || 0))
+        || (report.accslots !== undefined && report.accslots !== accslots)
+    );
     const nothingToClean = hasReport && report.unusedCount === 0 && report.replaceableCount === 0;
 
     const [, setTick] = useState(0);

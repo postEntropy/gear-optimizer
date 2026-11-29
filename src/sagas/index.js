@@ -1,4 +1,4 @@
-import { buffers, eventChannel } from 'redux-saga'
+import { buffers, END, eventChannel } from 'redux-saga'
 import { actionChannel, all, call, put, race, select, take, takeEvery } from 'redux-saga/effects'
 
 import { AUGMENT, AUGMENT_ASYNC } from '../actions/Augment'
@@ -137,8 +137,14 @@ export function* optimizeSavesAsync(action) {
 function cleaningChannel(state) {
     return eventChannel((emit) => {
         requestWorker('scanUseless', state, (progress) => emit({ progress }))
-            .then((response) => emit({ report: response.report }))
-            .catch((error) => emit({ error: error.message }));
+            .then((response) => {
+                emit({ report: response.report });
+                emit(END);
+            })
+            .catch((error) => {
+                emit({ error: error.message });
+                emit(END);
+            });
         return () => {};
     });
 }
@@ -185,6 +191,9 @@ export function* cleaningReportAsync(action) {
             done: call(consumeCleaningChannel, channel),
             cancelled: take(TERMINATE)
         });
+    } catch (err) {
+        console.error('Cleaning report failed:', err);
+        yield put({ type: TERMINATE });
     } finally {
         channel.close();
     }
